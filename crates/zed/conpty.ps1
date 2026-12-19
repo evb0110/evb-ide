@@ -5,7 +5,14 @@ $url = 'https://github.com/microsoft/terminal/releases/download/v1.25.1912.0/Mic
 $checksum = '05fe9b571ea4fb198f5012405cb39a132cf23eee50feaa496524c149b2502692'
 $package = Join-Path $env:OUT_DIR 'conpty.nupkg'
 Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $package -TimeoutSec 120
-if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ne $checksum) {
+# The runner's noninteractive Windows PowerShell session can lack Get-FileHash.
+$sha256 = [Security.Cryptography.SHA256]::Create()
+try {
+    $digest = $sha256.ComputeHash([IO.File]::ReadAllBytes($package))
+} finally {
+    $sha256.Dispose()
+}
+if ([BitConverter]::ToString($digest).Replace('-', '') -ne $checksum) {
     throw 'Unexpected ConPTY package checksum'
 }
 
