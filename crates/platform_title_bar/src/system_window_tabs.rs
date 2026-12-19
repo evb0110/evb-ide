@@ -57,41 +57,34 @@ impl ProjectTab {
                 .downcast::<MultiWorkspace>()
                 .and_then(|handle| handle.entity(cx).ok())
         };
-        let root_names_and_paths: Vec<(String, Arc<Path>)> = multi_workspace
-            .map(|multi_workspace| {
-                let project = multi_workspace
-                    .read(cx)
-                    .workspace()
-                    .read(cx)
-                    .project()
-                    .read(cx);
-                project
-                    .visible_worktrees(cx)
-                    .map(|worktree| {
-                        let worktree = worktree.read(cx);
-                        (worktree.root_name_str().to_string(), worktree.abs_path())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let name = if root_names_and_paths.is_empty() {
+        let mut root_paths = Vec::new();
+        let mut name = String::new();
+        if let Some(multi_workspace) = multi_workspace {
+            let project = multi_workspace
+                .read(cx)
+                .workspace()
+                .read(cx)
+                .project()
+                .read(cx);
+            for worktree in project.visible_worktrees(cx) {
+                let worktree = worktree.read(cx);
+                if !root_paths.is_empty() {
+                    name.push_str(", ");
+                }
+                name.push_str(worktree.root_name_str());
+                root_paths.push(worktree.abs_path());
+            }
+        }
+        let name = if root_paths.is_empty() {
             tab.title.clone()
         } else {
-            root_names_and_paths
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-                .into()
+            name.into()
         };
         Self {
             tab,
             name,
             location: None,
-            root_paths: root_names_and_paths
-                .into_iter()
-                .map(|(_, path)| path)
-                .collect(),
+            root_paths,
         }
     }
 
@@ -100,6 +93,9 @@ impl ProjectTab {
             .iter()
             .map(|tab| Self::new(tab.clone(), window, cx))
             .collect();
+        if project_tabs.len() <= 1 {
+            return project_tabs;
+        }
         let mut tabs_per_name = HashMap::<SharedString, usize>::new();
         for project_tab in &project_tabs {
             *tabs_per_name.entry(project_tab.name.clone()).or_default() += 1;
@@ -124,24 +120,11 @@ impl ProjectTab {
         }
         project_tabs
     }
-
-    fn tooltip(&self) -> Option<SharedString> {
-        if self.root_paths.is_empty() {
-            return None;
-        }
-        Some(
-            self.root_paths
-                .iter()
-                .map(|path| path.compact().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("\n")
-                .into(),
-        )
-    }
 }
 
 pub struct SystemWindowTabs {
     tab_bar_scroll_handle: ScrollHandle,
+    last_reveal: Option<(usize, Pixels, SystemWindowTab)>,
     last_dragged_tab: Option<DraggedWindowTab>,
     should_move_window: bool,
 }
@@ -153,6 +136,7 @@ impl SystemWindowTabs {
 
         Self {
             tab_bar_scroll_handle: ScrollHandle::new(),
+            last_reveal: None,
             last_dragged_tab: None,
             should_move_window: false,
         }
@@ -256,7 +240,6 @@ impl SystemWindowTabs {
         ix: usize,
         project_tab: ProjectTab,
         next_tab_is_active: bool,
-        tabs: Vec<SystemWindowTab>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -268,12 +251,11 @@ impl SystemWindowTabs {
         let border_color = colors.border;
         let hover_background = colors.ghost_element_hover;
 
-        let tooltip = project_tab.tooltip();
         let ProjectTab {
             tab: item,
             name,
             location,
-            ..
+            root_paths,
         } = project_tab;
         let is_active = window.window_handle().window_id() == item.id;
 
@@ -298,7 +280,16 @@ impl SystemWindowTabs {
 
         let label = h_flex()
             .min_w_0()
-            .gap_1()
+            .gap_1p5()
+            .child(
+                Icon::new(IconName::Folder)
+                    .size(IconSize::Small)
+                    .color(if is_active {
+                        Color::Accent
+                    } else {
+                        Color::Muted
+                    }),
+            )
             .child(
                 Label::new(name.clone())
                     .size(LabelSize::Small)
@@ -344,7 +335,7 @@ impl SystemWindowTabs {
             .cursor_pointer()
             .map(|tab| {
                 if is_active {
-                    tab.bg(colors.tab_bar_background)
+                    tab.bg(colors.tab_active_background)
                         .border_color(border_color)
                         .child(
                             div()
@@ -370,7 +361,16 @@ impl SystemWindowTabs {
                         })
                 }
             })
-            .when_some(tooltip, |tab, tooltip| tab.tooltip(Tooltip::text(tooltip)))
+            .when(!root_paths.is_empty(), |tab| {
+                tab.tooltip(move |_, cx| {
+                    let paths = root_paths
+                        .iter()
+                        .map(|path| path.compact().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Tooltip::simple(paths, cx)
+                })
+            })
             .on_drag(
                 DraggedWindowTab {
                     id: item.id,
@@ -430,65 +430,39 @@ impl SystemWindowTabs {
             .trigger(|_, _, _| tab)
             .menu(move |window, cx| {
                 let focus_handle = cx.focus_handle();
-                let tabs = tabs.clone();
-                let other_tabs = tabs.clone();
-                let move_tabs = tabs.clone();
-                let merge_tabs = tabs.clone();
-
-                ContextMenu::build(window, cx, move |mut menu, _window_, _cx| {
-                    menu = menu.entry("Close Tab", None, move |window, cx| {
-                        Self::handle_right_click_action(
-                            cx,
-                            window,
-                            &tabs,
-                            |tab| tab.id == item.id,
-                            |window, cx| {
-                                window.dispatch_action(Box::new(CloseWindow), cx);
-                            },
-                        );
-                    });
-
-                    menu = menu.entry("Close Other Tabs", None, move |window, cx| {
-                        Self::handle_right_click_action(
-                            cx,
-                            window,
-                            &other_tabs,
-                            |tab| tab.id != item.id,
-                            |window, cx| {
-                                window.dispatch_action(Box::new(CloseWindow), cx);
-                            },
-                        );
-                    });
-
-                    menu = menu.entry("Move Tab to New Window", None, move |window, cx| {
-                        Self::handle_right_click_action(
-                            cx,
-                            window,
-                            &move_tabs,
-                            |tab| tab.id == item.id,
-                            |window, cx| {
-                                SystemWindowTabController::move_tab_to_new_window(
-                                    cx,
-                                    window.window_handle().window_id(),
-                                );
-                                window.move_tab_to_new_window();
-                            },
-                        );
-                    });
-
-                    menu = menu.entry("Show All Tabs", None, move |window, cx| {
-                        Self::handle_right_click_action(
-                            cx,
-                            window,
-                            &merge_tabs,
-                            |tab| tab.id == item.id,
-                            |window, _cx| {
-                                window.toggle_window_tab_overview();
-                            },
-                        );
-                    });
-
-                    menu.context(focus_handle)
+                ContextMenu::build(window, cx, move |menu, _, _| {
+                    menu.entry("Close Tab", None, move |window, cx| {
+                        close_window(item.handle, window, cx);
+                    })
+                    .entry("Close Other Tabs", None, move |window, cx| {
+                        let others = cx
+                            .global::<SystemWindowTabController>()
+                            .tabs(item.id)
+                            .into_iter()
+                            .flatten()
+                            .filter(|tab| tab.id != item.id)
+                            .map(|tab| tab.handle)
+                            .collect::<Vec<_>>();
+                        for handle in others {
+                            close_window(handle, window, cx);
+                        }
+                    })
+                    .separator()
+                    .entry("Move Tab to New Window", None, move |window, cx| {
+                        with_window(item.handle, window, cx, |window, cx| {
+                            SystemWindowTabController::move_tab_to_new_window(
+                                cx,
+                                window.window_handle().window_id(),
+                            );
+                            window.move_tab_to_new_window();
+                        });
+                    })
+                    .entry("Show All Tabs", None, move |window, cx| {
+                        with_window(item.handle, window, cx, |window, _| {
+                            window.toggle_window_tab_overview();
+                        });
+                    })
+                    .context(focus_handle)
                 })
             })
     }
@@ -496,43 +470,27 @@ impl SystemWindowTabs {
     fn handle_tab_drop(dragged_tab: &DraggedWindowTab, ix: usize, cx: &mut Context<Self>) {
         SystemWindowTabController::update_tab_position(cx, dragged_tab.id, ix);
     }
+}
 
-    fn handle_right_click_action<F, P>(
-        cx: &mut App,
-        window: &mut Window,
-        tabs: &Vec<SystemWindowTab>,
-        predicate: P,
-        mut action: F,
-    ) where
-        P: Fn(&SystemWindowTab) -> bool,
-        F: FnMut(&mut Window, &mut App),
-    {
-        for tab in tabs {
-            if predicate(tab) {
-                if tab.id == window.window_handle().window_id() {
-                    action(window, cx);
-                } else {
-                    tab.handle
-                        .update(cx, |_view, window, cx| {
-                            action(window, cx);
-                        })
-                        .log_err();
-                }
-            }
-        }
+fn with_window(
+    handle: AnyWindowHandle,
+    window: &mut Window,
+    cx: &mut App,
+    action: impl FnOnce(&mut Window, &mut App),
+) {
+    if handle.window_id() == window.window_handle().window_id() {
+        action(window, cx);
+    } else {
+        handle
+            .update(cx, |_, window, cx| action(window, cx))
+            .log_err();
     }
 }
 
 fn close_window(handle: AnyWindowHandle, window: &mut Window, cx: &mut App) {
-    if handle.window_id() == window.window_handle().window_id() {
+    with_window(handle, window, cx, |window, cx| {
         window.dispatch_action(Box::new(CloseWindow), cx);
-    } else {
-        handle
-            .update(cx, |_, window, cx| {
-                window.dispatch_action(Box::new(CloseWindow), cx);
-            })
-            .log_err();
-    }
+    });
 }
 
 impl Render for SystemWindowTabs {
@@ -540,42 +498,51 @@ impl Render for SystemWindowTabs {
         let use_system_window_tabs = WorkspaceSettings::get_global(cx).use_system_window_tabs;
 
         let controller = cx.global::<SystemWindowTabController>();
-        let visible = controller.is_visible();
-        let current_window_tab = vec![SystemWindowTab::new(
-            SharedString::from(window.window_title()),
-            window.window_handle(),
-        )];
-        let tabs = controller
-            .tabs(window.window_handle().window_id())
-            .unwrap_or(&current_window_tab)
-            .clone();
-
-        if (!window.tab_bar_visible() && !visible) || (!use_system_window_tabs && tabs.len() <= 1) {
+        let active_window_id = window.window_handle().window_id();
+        let tabs = controller.tabs(active_window_id);
+        if (!window.tab_bar_visible() && !controller.is_visible())
+            || (!use_system_window_tabs && tabs.is_none_or(|tabs| tabs.len() <= 1))
+        {
+            self.last_reveal = None;
             return h_flex().into_any_element();
         }
 
-        let active_window_id = window.window_handle().window_id();
-        let project_tabs = ProjectTab::for_tabs(&tabs, window, cx);
-        let next_tab_is_active: Vec<bool> = (0..project_tabs.len())
-            .map(|ix| {
-                project_tabs
-                    .get(ix + 1)
-                    .is_some_and(|next| next.tab.id == active_window_id)
-            })
-            .collect();
+        let project_tabs = if let Some(tabs) = tabs {
+            ProjectTab::for_tabs(tabs, window, cx)
+        } else {
+            vec![ProjectTab::new(
+                SystemWindowTab::new(window.window_title().into(), window.window_handle()),
+                window,
+                cx,
+            )]
+        };
+        let active_index = project_tabs
+            .iter()
+            .position(|project| project.tab.id == active_window_id);
+        // Each project has its own scroll handle. Reveal it on activation or resize,
+        // but leave manual scrolling alone on ordinary redraws.
+        if let Some(index) = active_index
+            && let Some(tab) = tabs.and_then(|tabs| tabs.get(index))
+        {
+            let width = window.viewport_size().width;
+            if self
+                .last_reveal
+                .as_ref()
+                .is_none_or(|(last_index, last_width, last_tab)| {
+                    index != *last_index
+                        || width != *last_width
+                        || tab.last_active_at != last_tab.last_active_at
+                })
+            {
+                self.tab_bar_scroll_handle.scroll_to_item(index);
+                self.last_reveal = Some((index, width, tab.clone()));
+            }
+        }
         let tab_items = project_tabs
             .into_iter()
-            .zip(next_tab_is_active)
             .enumerate()
-            .map(|(ix, (project_tab, next_tab_is_active))| {
-                self.render_tab(
-                    ix,
-                    project_tab,
-                    next_tab_is_active,
-                    tabs.clone(),
-                    window,
-                    cx,
-                )
+            .map(|(ix, project_tab)| {
+                self.render_tab(ix, project_tab, active_index == Some(ix + 1), window, cx)
             })
             .collect::<Vec<_>>();
 
@@ -604,15 +571,9 @@ impl Render for SystemWindowTabs {
                         && cx.has_active_drag()
                     {
                         SystemWindowTabController::move_tab_to_new_window(cx, tab.id);
-                        if tab.id == window.window_handle().window_id() {
+                        with_window(tab.handle, window, cx, |window, _| {
                             window.move_tab_to_new_window();
-                        } else {
-                            tab.handle
-                                .update(cx, |_, window, _cx| {
-                                    window.move_tab_to_new_window();
-                                })
-                                .log_err();
-                        }
+                        });
                     }
                 }),
             )

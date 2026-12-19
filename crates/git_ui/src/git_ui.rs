@@ -51,6 +51,7 @@ pub mod git_panel;
 mod git_panel_settings;
 pub mod git_picker;
 mod git_runtime_diagnostics;
+mod line_history;
 pub mod multi_diff_view;
 pub mod picker_prompt;
 pub mod project_diff;
@@ -121,6 +122,7 @@ pub fn init(cx: &mut App) {
         CommitModal::register(workspace);
         git_panel::register(workspace);
         git_log_panel::register(workspace);
+        workspace.register_action(line_history::open);
         repository_selector::register(workspace);
         git_picker::register(workspace);
 

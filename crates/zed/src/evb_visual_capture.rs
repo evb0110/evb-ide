@@ -189,6 +189,23 @@ const { pending, refresh } = await useFetch('/api/trip', { query: { id: 'alps' }
     git(&["config", "branch.master.remote", "origin"])?;
     git(&["config", "branch.master.merge", "refs/heads/master"])?;
 
+    if std::env::var_os("EVB_LINE_HISTORY_CAPTURE").is_some() {
+        let file = path.join("server/api/trip.get.ts");
+        let text = std::fs::read_to_string(&file)?;
+        std::fs::write(&file, text.replace("Trip not found", "Trip unavailable"))?;
+        git(&[
+            "commit",
+            "-qam",
+            "Use a single error for private and missing trips",
+            "--author=Riley Park <riley@example.com>",
+        ])?;
+        std::fs::write(
+            &file,
+            text.replace("Trip not found", "This trip is unavailable"),
+        )?;
+        git(&["commit", "-qam", "Clarify the trip error message"])?;
+    }
+
     // Leave an uncommitted change for the Commit panel.
     let api = path.join("server/api/trip.get.ts");
     let text = std::fs::read_to_string(&api)?;
@@ -247,6 +264,7 @@ mod capture {
             workspace::init(app_state.clone(), cx);
             release_channel::init(semver::Version::new(0, 0, 0), cx);
             command_palette::init(cx);
+            file_finder::init(cx);
             editor::init(cx);
             call::init(app_state.client.clone(), app_state.user_store.clone(), cx);
             title_bar::init(cx);
@@ -372,6 +390,43 @@ mod capture {
             .log_err();
         open_file(&workspace, any_window, "server/api/trip.get.ts", &mut cx)?;
         settle(&mut cx, 20);
+        if std::env::var_os("EVB_LINE_HISTORY_CAPTURE").is_some() {
+            let editor = workspace
+                .read_with(&mut cx, |workspace, cx| {
+                    workspace.active_item_as::<editor::Editor>(cx)
+                })
+                .context("fixture editor")?;
+            cx.update_window(any_window, |_, window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.change_selections(Default::default(), window, cx, |selections| {
+                        selections.select_ranges([
+                            language::Point::new(10, 0)..language::Point::new(13, 0)
+                        ]);
+                    });
+                });
+            })?;
+            settle(&mut cx, 5);
+            right_click(&mut cx, any_window, point(px(414.), px(300.)));
+            save(&mut cx, any_window, &output_dir, "line-history-menu")?;
+            cx.simulate_click(any_window, point(px(503.), px(804.)), Default::default());
+            wait_real_time(&mut cx, Duration::from_secs(2));
+            save(&mut cx, any_window, &output_dir, "line-history-latest")?;
+            let title = workspace.read_with(&mut cx, |workspace, cx| {
+                workspace
+                    .active_item(cx)
+                    .map(|item| item.tab_content_text(0, cx))
+            });
+            anyhow::ensure!(
+                title.as_deref() == Some("History · trip.get.ts:11–13"),
+                "unexpected tab {title:?}"
+            );
+            cx.simulate_click(any_window, point(px(355.), px(192.)), Default::default());
+            settle(&mut cx, 5);
+            set_theme(&mut cx, "IntelliJ Dark");
+            settle(&mut cx, 5);
+            save(&mut cx, any_window, &output_dir, "line-history-earlier")?;
+            return Ok(());
+        }
         if std::env::var_os("EVB_PROJECT_TABS_CAPTURE").is_some() {
             return capture_project_tabs(
                 &workspace,
@@ -812,25 +867,25 @@ mod capture {
         let before_drag = cx.capture_screenshot(second)?;
         cx.simulate_mouse_down(
             window,
-            point(px(1050.), px(46.)),
+            point(px(143.), px(46.)),
             MouseButton::Left,
             Default::default(),
         );
         cx.simulate_mouse_move(
             window,
-            point(px(1000.), px(46.)),
+            point(px(122.), px(46.)),
             MouseButton::Left,
             Default::default(),
         );
         cx.simulate_mouse_move(
             window,
-            point(px(350.), px(46.)),
+            point(px(46.), px(46.)),
             MouseButton::Left,
             Default::default(),
         );
         cx.simulate_mouse_up(
             window,
-            point(px(350.), px(46.)),
+            point(px(46.), px(46.)),
             MouseButton::Left,
             Default::default(),
         );
@@ -1105,7 +1160,7 @@ mod capture {
         // The `server/api/trip.get.ts` row of the file list.
         cx.simulate_click(
             window,
-            point(px(PROJECT_SEARCH_LIST_X), px(211.)),
+            point(px(PROJECT_SEARCH_LIST_X), px(268.)),
             Default::default(),
         );
         settle(cx, 5);

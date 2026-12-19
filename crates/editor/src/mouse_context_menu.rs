@@ -217,6 +217,10 @@ pub fn deploy_context_menu(
                         .is_some()
                 });
 
+        let can_show_line_history = has_git_repo
+            && project.read(cx).is_local()
+            && editor.buffer.read(cx).as_singleton().is_some()
+            && editor.selections.count() == 1;
         let evaluate_selection = window.is_action_available(&EvaluateSelectedText, cx);
         let run_to_cursor = window.is_action_available(&RunToCursor, cx);
         let format_selections = window.is_action_available(&FormatSelections, cx);
@@ -321,6 +325,16 @@ pub fn deploy_context_menu(
                     "Copy Permalink to Line",
                     Box::new(CopyPermalinkToLine),
                 )
+                .when(can_show_line_history, |menu| {
+                    menu.action(
+                        if has_selections {
+                            "Show History for Selection"
+                        } else {
+                            "Show History for Line"
+                        },
+                        Box::new(git::LineHistory),
+                    )
+                })
                 .action_disabled_when(
                     !has_git_repo,
                     "View File History",

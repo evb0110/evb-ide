@@ -124,6 +124,12 @@
       File histories open as editor tabs.
     </p>
     <p>
+      Select lines in a local Git file, right-click and choose <strong>Show History for Selection</strong>.
+      Click a commit or use the arrow keys to see what changed in those lines. Choose <strong>Open Commit</strong>
+      to see the whole change. With no selection, <strong>Show History for Line</strong> follows the line under
+      the cursor.
+    </p>
+    <p>
       Right-click a commit in the log or a file's history for WebStorm's commit menu: create a patch, cherry-pick,
       check out, reset (soft, mixed, hard or keep), revert, undo, edit the message, fix up with staged changes, drop,
       push up to it, work with the branches at it, and create a branch or tag. Changes to history need a history without

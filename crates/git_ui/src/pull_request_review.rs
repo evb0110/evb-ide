@@ -151,19 +151,17 @@ impl LineMap {
     }
 
     pub(crate) fn head_to_buffer(&self, head_line: u32) -> Option<u32> {
-        self.runs.iter().find_map(|&(head, buffer, len)| {
-            (head..head + len)
-                .contains(&head_line)
-                .then(|| buffer + head_line - head)
-        })
+        let index = self.runs.partition_point(|&(head, _, _)| head <= head_line);
+        let &(head, buffer, len) = self.runs.get(index.checked_sub(1)?)?;
+        (head_line - head < len).then(|| buffer + (head_line - head))
     }
 
     pub(crate) fn buffer_to_head(&self, buffer_line: u32) -> Option<u32> {
-        self.runs.iter().find_map(|&(head, buffer, len)| {
-            (buffer..buffer + len)
-                .contains(&buffer_line)
-                .then(|| head + buffer_line - buffer)
-        })
+        let index = self
+            .runs
+            .partition_point(|&(_, buffer, _)| buffer <= buffer_line);
+        let &(head, buffer, len) = self.runs.get(index.checked_sub(1)?)?;
+        (buffer_line - buffer < len).then(|| head + (buffer_line - buffer))
     }
 }
 
@@ -195,6 +193,7 @@ struct ReviewAddon {
     head_text: Option<HeadText>,
     head_text_task: Option<gpui::Task<()>>,
     remap_task: Option<gpui::Task<()>>,
+    mapping: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     expanded: HashSet<String>,
     comment_action: Option<Subscription>,
@@ -253,6 +252,7 @@ pub(crate) fn register_editor(editor: &mut Editor, cx: &mut Context<Editor>) {
         head_text: None,
         head_text_task: None,
         remap_task: None,
+        mapping: None,
         _subscriptions: subscriptions,
         expanded: HashSet::default(),
         comment_action: None,
@@ -325,45 +325,6 @@ fn buffer_text(editor: &Editor, cx: &App) -> Option<String> {
 
 fn refresh_blocks(editor: &mut Editor, force: bool, cx: &mut Context<Editor>) {
     let found = editor_path(editor, cx).and_then(|path| review_for_file(&path, cx));
-    // Threads on deleted lines count the base commit's lines, and outdated ones have none; both
-    // stay in the status bar list, which opens them on GitHub.
-    let mut threads: Vec<(ReviewThread, u32)> = Vec::new();
-    // Mapping diffs the whole file against its head version, so files without threads skip it.
-    if let Some((work_directory, relative, review)) = &found
-        && review
-            .review
-            .threads
-            .iter()
-            .any(|thread| &thread.path == relative && thread.on_head && thread.line.is_some())
-        && let Some(sha) = review.review.head_sha.clone()
-        && let Some(head) = ensure_head_text(editor, work_directory, relative, &sha, cx)
-        && let Some(text) = buffer_text(editor, cx)
-    {
-        let map = LineMap::new(&head, &text);
-        threads = review
-            .review
-            .threads
-            .iter()
-            .filter(|thread| &thread.path == relative && thread.on_head)
-            .filter_map(|thread| {
-                let last = thread.line?.checked_sub(1)?;
-                let row = map.head_to_buffer(last)?;
-                // A comment on several lines shows inline only while all of them are unchanged
-                // and still together; otherwise it stays in the status bar list.
-                let first = thread
-                    .start_line
-                    .and_then(|line| line.checked_sub(1))
-                    .unwrap_or(last)
-                    .min(last);
-                let unchanged = (first..last).all(|head_row| {
-                    map.head_to_buffer(head_row)
-                        .is_some_and(|buffer_row| buffer_row + (last - head_row) == row)
-                });
-                unchanged.then(|| (thread.clone(), row))
-            })
-            .collect();
-    }
-
     let wants_action = found.is_some();
     let has_action = editor
         .addon::<ReviewAddon>()
@@ -380,6 +341,78 @@ fn refresh_blocks(editor: &mut Editor, force: bool, cx: &mut Context<Editor>) {
         }
     }
 
+    // An edit, a new review or a file rename invalidates any in-flight mapping.
+    if let Some(addon) = editor.addon_mut::<ReviewAddon>() {
+        addon.mapping = None;
+    }
+    if let Some((work_directory, relative, review)) = found
+        && review
+            .review
+            .threads
+            .iter()
+            .any(|thread| thread.path == relative && thread.on_head && thread.line.is_some())
+        && let Some(sha) = &review.review.head_sha
+        && let Some(head) = ensure_head_text(editor, &work_directory, &relative, sha, cx)
+        && let Some(buffer) = editor.buffer().read(cx).as_singleton()
+    {
+        let text = buffer.read(cx).as_rope().clone();
+        let version = buffer.read(cx).version();
+        let mapping = cx.background_spawn({
+            let review = review.clone();
+            async move {
+                let map = LineMap::new(&head, &text.to_string());
+                review
+                    .review
+                    .threads
+                    .iter()
+                    .filter(|thread| thread.path == relative && thread.on_head)
+                    .filter_map(|thread| {
+                        let last = thread.line?.checked_sub(1)?;
+                        let row = map.head_to_buffer(last)?;
+                        // A comment on several lines shows inline only while all of them are unchanged
+                        // and still together; otherwise it stays in the status bar list.
+                        let first = thread
+                            .start_line
+                            .and_then(|line| line.checked_sub(1))
+                            .unwrap_or(last)
+                            .min(last);
+                        let unchanged = (first..last).all(|head_row| {
+                            map.head_to_buffer(head_row)
+                                .is_some_and(|buffer_row| buffer_row + (last - head_row) == row)
+                        });
+                        unchanged.then(|| (thread.clone(), row))
+                    })
+                    .collect::<Vec<_>>()
+            }
+        });
+        let task = cx.spawn(async move |editor, cx| {
+            let threads = mapping.await;
+            editor
+                .update(cx, |editor, cx| {
+                    if buffer.read(cx).version() == version
+                        && branch_review(&work_directory, cx)
+                            .is_some_and(|current| Arc::ptr_eq(&current, &review))
+                    {
+                        install_blocks(editor, Some(&review), threads, force, cx);
+                    }
+                })
+                .log_err();
+        });
+        if let Some(addon) = editor.addon_mut::<ReviewAddon>() {
+            addon.mapping = Some(task);
+        }
+        return;
+    }
+    install_blocks(editor, None, Vec::new(), force, cx);
+}
+
+fn install_blocks(
+    editor: &mut Editor,
+    review: Option<&Arc<BranchReview>>,
+    threads: Vec<(ReviewThread, u32)>,
+    force: bool,
+    cx: &mut Context<Editor>,
+) {
     let Some(addon) = editor.addon::<ReviewAddon>() else {
         return;
     };
@@ -394,7 +427,7 @@ fn refresh_blocks(editor: &mut Editor, force: bool, cx: &mut Context<Editor>) {
     let max_row = snapshot.max_point().row;
     let editor_handle = cx.weak_entity();
     let mut blocks = Vec::new();
-    if let Some((_, _, review)) = &found {
+    if let Some(review) = review {
         for (thread, row) in &threads {
             let row = (*row).min(max_row);
             // Below the line: the anchor's row is the one the thread is about.
@@ -437,6 +470,7 @@ fn schedule_remap(editor: &mut Editor, cx: &mut Context<Editor>) {
             .log_err();
     });
     if let Some(addon) = editor.addon_mut::<ReviewAddon>() {
+        addon.mapping = None;
         addon.remap_task = Some(task);
     }
 }

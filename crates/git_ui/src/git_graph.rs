@@ -1178,13 +1178,13 @@ fn filter_dropdown(
         .into_any_element()
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct BranchTreeRow {
     depth: usize,
     kind: BranchTreeRowKind,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum BranchTreeRowKind {
     Head,
     Group {
@@ -1742,6 +1742,7 @@ pub struct GitGraph {
     _authors_task: Option<Task<()>>,
     show_branches: bool,
     collapsed_branch_groups: HashSet<SharedString>,
+    branch_tree: Option<(Arc<[Branch]>, Rc<[BranchTreeRow]>)>,
     /// Branches containing the selected commit, for "In N branches".
     selected_commit_branches: Option<(Oid, Vec<SharedString>)>,
     _selected_commit_branches_task: Option<Task<()>>,
@@ -2013,6 +2014,7 @@ impl GitGraph {
             _authors_task: None,
             show_branches: true,
             collapsed_branch_groups: HashSet::default(),
+            branch_tree: None,
             selected_commit_branches: None,
             _selected_commit_branches_task: None,
         };
@@ -2883,7 +2885,7 @@ impl GitGraph {
 
     /// WebStorm's branches tree beside the log: HEAD, local branches and each
     /// remote, grouped into folders at `/`. Clicking a branch shows its log.
-    fn render_branches_sidebar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_branches_sidebar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.show_branches || self.is_path_history() {
             return None;
         }
@@ -2895,132 +2897,38 @@ impl GitGraph {
             .as_ref()
             .map(|branch| branch.name().to_string());
         let selected_revision = self.log_filter().revision;
-        let rows = branch_tree_rows(&branches, &self.collapsed_branch_groups);
-        let colors = cx.theme().colors();
-
-        let row_elements = rows.into_iter().enumerate().map(|(index, row)| {
-            let indent = px(8. + 14. * row.depth as f32);
-            let base = h_flex()
-                .id(("git-graph-branch-row", index))
-                .w_full()
-                .h_6()
-                .pl(indent)
-                .pr_2()
-                .gap_1()
-                .cursor_pointer()
-                .hover(|style| style.bg(colors.element_hover));
-            match row.kind {
-                BranchTreeRowKind::Head => {
-                    let is_selected = selected_revision.as_deref() == Some("HEAD");
-                    base.when(is_selected, |this| this.bg(colors.element_selected))
-                        .child(
-                            Icon::new(IconName::GitCommit)
-                                .size(IconSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .child(Label::new("HEAD (Current Branch)").size(LabelSize::Small))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_log_filter(cx, |filter| {
-                                filter.revision =
-                                    (!is_selected).then(|| SharedString::from("HEAD"));
-                            });
-                        }))
-                        .into_any_element()
-                }
-                BranchTreeRowKind::Group {
-                    key,
-                    label,
-                    collapsed,
-                } => base
-                    .child(
-                        Icon::new(if collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .size(IconSize::XSmall)
-                        .color(Color::Muted),
-                    )
-                    .child(
-                        Icon::new(IconName::Folder)
-                            .size(IconSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .child(Label::new(label).size(LabelSize::Small).truncate())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.collapsed_branch_groups.remove(&key) {
-                            this.collapsed_branch_groups.insert(key.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-                BranchTreeRowKind::Branch { branch, label } => {
-                    let is_selected = selected_revision.as_ref() == Some(&branch.ref_name);
-                    let is_current =
-                        !branch.is_remote() && current_branch.as_deref() == Some(branch.name());
-                    let ref_name = branch.ref_name.clone();
-                    let tip = branch
-                        .most_recent_commit
-                        .as_ref()
-                        .and_then(|commit| commit.sha.parse::<Oid>().ok());
-                    let current = current_branch.clone();
-                    base.when(is_selected, |this| this.bg(colors.element_selected))
-                        .child(
-                            Icon::new(if is_current {
-                                IconName::Check
-                            } else {
-                                IconName::GitBranch
-                            })
-                            .size(IconSize::Small)
-                            .color(if is_current {
-                                Color::Accent
-                            } else {
-                                Color::Muted
-                            }),
-                        )
-                        .child(
-                            Label::new(label)
-                                .size(LabelSize::Small)
-                                .truncate()
-                                .when(is_current, |label| label.weight(gpui::FontWeight::SEMIBOLD)),
-                        )
-                        .tooltip(Tooltip::text(branch.name().to_string()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let ref_name = ref_name.clone();
-                            this.update_log_filter(cx, |filter| {
-                                filter.revision = (!is_selected).then_some(ref_name);
-                            });
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                let (Some(tip), Some(repository)) = (tip, this.get_repository(cx))
-                                else {
-                                    return;
-                                };
-                                let target = crate::commit_operations::CommitTarget {
-                                    sha: tip,
-                                    repository: repository.downgrade(),
-                                    workspace: this.workspace.clone(),
-                                };
-                                let branch = branch.clone();
-                                let current = current.clone();
-                                let menu = ContextMenu::build(window, cx, move |menu, _, _| {
-                                    crate::commit_operations::branch_actions(
-                                        menu.header(format!("Branch {}", branch.name())),
-                                        &target,
-                                        &branch,
-                                        current.as_deref(),
-                                    )
-                                });
-                                this.set_context_menu(menu, event.position, None, window, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .into_any_element()
-                }
+        // The repository publishes a new immutable slice on a branch scan. Hover and
+        // selection changes can reuse the sorted tree without comparing every branch.
+        let rows = match &self.branch_tree {
+            Some((source, rows)) if Arc::ptr_eq(source, &branches) => rows.clone(),
+            _ => {
+                let rows: Rc<[_]> =
+                    branch_tree_rows(&branches, &self.collapsed_branch_groups).into();
+                self.branch_tree = Some((branches, rows.clone()));
+                rows
             }
-        });
+        };
+        let colors = cx.theme().colors();
+        let border = colors.border_variant;
+        let background = colors.panel_background;
+        let list = uniform_list(
+            "git-graph-branch-list",
+            rows.len(),
+            cx.processor(move |_, range: Range<usize>, _, cx| {
+                range
+                    .filter_map(|index| {
+                        Some(Self::render_branch_row(
+                            index,
+                            rows.get(index)?.clone(),
+                            current_branch.as_deref(),
+                            selected_revision.as_deref(),
+                            cx,
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .flex_1();
 
         Some(
             v_flex()
@@ -3029,13 +2937,142 @@ impl GitGraph {
                 .h_full()
                 .flex_none()
                 .py_1()
-                .overflow_y_scroll()
                 .border_r_1()
-                .border_color(colors.border_variant)
-                .bg(colors.panel_background)
-                .children(row_elements)
+                .border_color(border)
+                .bg(background)
+                .child(list)
                 .into_any_element(),
         )
+    }
+
+    fn render_branch_row(
+        index: usize,
+        row: BranchTreeRow,
+        current_branch: Option<&str>,
+        selected_revision: Option<&str>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors();
+        let indent = px(8. + 14. * row.depth as f32);
+        let base = h_flex()
+            .id(("git-graph-branch-row", index))
+            .w_full()
+            .h_6()
+            .pl(indent)
+            .pr_2()
+            .gap_1()
+            .cursor_pointer()
+            .hover(|style| style.bg(colors.element_hover));
+        match row.kind {
+            BranchTreeRowKind::Head => {
+                let is_selected = selected_revision == Some("HEAD");
+                base.when(is_selected, |this| this.bg(colors.element_selected))
+                    .child(
+                        Icon::new(IconName::GitCommit)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(Label::new("HEAD (Current Branch)").size(LabelSize::Small))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_log_filter(cx, |filter| {
+                            filter.revision = (!is_selected).then(|| SharedString::from("HEAD"));
+                        });
+                    }))
+                    .into_any_element()
+            }
+            BranchTreeRowKind::Group {
+                key,
+                label,
+                collapsed,
+            } => base
+                .child(
+                    Icon::new(if collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+                )
+                .child(
+                    Icon::new(IconName::Folder)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(Label::new(label).size(LabelSize::Small).truncate())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.collapsed_branch_groups.remove(&key) {
+                        this.collapsed_branch_groups.insert(key.clone());
+                    }
+                    this.branch_tree = None;
+                    cx.notify();
+                }))
+                .into_any_element(),
+            BranchTreeRowKind::Branch { branch, label } => {
+                let is_selected = selected_revision == Some(branch.ref_name.as_ref());
+                let is_current = !branch.is_remote() && current_branch == Some(branch.name());
+                let ref_name = branch.ref_name.clone();
+                let tip = branch
+                    .most_recent_commit
+                    .as_ref()
+                    .and_then(|commit| commit.sha.parse::<Oid>().ok());
+                let current = current_branch.map(str::to_owned);
+                base.when(is_selected, |this| this.bg(colors.element_selected))
+                    .child(
+                        Icon::new(if is_current {
+                            IconName::Check
+                        } else {
+                            IconName::GitBranch
+                        })
+                        .size(IconSize::Small)
+                        .color(if is_current {
+                            Color::Accent
+                        } else {
+                            Color::Muted
+                        }),
+                    )
+                    .child(
+                        Label::new(label)
+                            .size(LabelSize::Small)
+                            .truncate()
+                            .when(is_current, |label| label.weight(gpui::FontWeight::SEMIBOLD)),
+                    )
+                    .tooltip(Tooltip::text(branch.name().to_string()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let ref_name = ref_name.clone();
+                        this.update_log_filter(cx, |filter| {
+                            filter.revision = (!is_selected).then_some(ref_name);
+                        });
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            let (Some(tip), Some(repository)) = (tip, this.get_repository(cx))
+                            else {
+                                return;
+                            };
+                            let target = crate::commit_operations::CommitTarget {
+                                sha: tip,
+                                repository: repository.downgrade(),
+                                workspace: this.workspace.clone(),
+                            };
+                            let branch = branch.clone();
+                            let current = current.clone();
+                            let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+                                crate::commit_operations::branch_actions(
+                                    menu.header(format!("Branch {}", branch.name())),
+                                    &target,
+                                    &branch,
+                                    current.as_deref(),
+                                )
+                            });
+                            this.set_context_menu(menu, event.position, None, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .into_any_element()
+            }
+        }
     }
 
     /// WebStorm's "Branch" filter of the Git log: show the history of every
@@ -7344,6 +7381,11 @@ mod tests {
         let panel = workspace.update_in(cx, |workspace, window, cx| {
             let panel = crate::git_log_panel::GitLogPanel::new(workspace, window, cx);
             workspace.add_panel(panel.clone(), window, cx);
+            assert!(
+                panel.read(cx).graph().is_none(),
+                "a closed Git Log must not start a graph"
+            );
+            workspace.focus_panel::<crate::git_log_panel::GitLogPanel>(window, cx);
             panel
         });
         cx.run_until_parked();
@@ -9064,6 +9106,11 @@ mod tests {
         let git_graph = workspace.update_in(cx, |workspace, window, cx| {
             let panel = crate::git_log_panel::GitLogPanel::new(workspace, window, cx);
             workspace.add_panel(panel.clone(), window, cx);
+            assert!(
+                panel.read(cx).graph().is_none(),
+                "a closed Git Log must not start a graph"
+            );
+            workspace.focus_panel::<crate::git_log_panel::GitLogPanel>(window, cx);
             panel
                 .read(cx)
                 .graph()

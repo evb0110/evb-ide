@@ -219,9 +219,14 @@ struct SearchResultFile {
     match_indices: Range<usize>,
 }
 
-fn group_matches_by_file(match_ranges: &[Range<Anchor>]) -> Vec<SearchResultFile> {
-    let mut files: Vec<SearchResultFile> = Vec::new();
-    for (index, range) in match_ranges.iter().enumerate() {
+fn update_file_groups(
+    files: &mut Vec<SearchResultFile>,
+    match_ranges: &[Range<Anchor>],
+    confirmed_prefix: usize,
+) {
+    // Only complete files are confirmed. Later files can still belong to the previous query.
+    files.truncate(files.partition_point(|file| file.match_indices.end <= confirmed_prefix));
+    for (index, range) in match_ranges.iter().enumerate().skip(confirmed_prefix) {
         let Some(buffer_id) = range.start.buffer_id() else {
             continue;
         };
@@ -235,7 +240,6 @@ fn group_matches_by_file(match_ranges: &[Range<Anchor>]) -> Vec<SearchResultFile
             }),
         }
     }
-    files
 }
 
 #[derive(Clone)]
@@ -398,6 +402,7 @@ pub struct ProjectSearch {
     pub excerpts: Entity<MultiBuffer>,
     pub pending_search: Option<Task<Option<SearchResults<SearchResult>>>>,
     pub match_ranges: Vec<Range<Anchor>>,
+    confirmed_match_count: usize,
     pub(crate) active_query: Option<SearchQuery>,
     last_search_query_text: Option<String>,
     pub search_id: usize,
@@ -522,6 +527,7 @@ pub struct ProjectSearchView {
     debounced_search: Option<Task<()>>,
     last_search_signature: Option<SearchSignature>,
     search_result_files: Vec<SearchResultFile>,
+    grouped_prefix: Option<(usize, usize)>,
     active_file_index: Option<usize>,
     file_list_scroll_handle: UniformListScrollHandle,
     file_list_width_save: Option<Task<()>>,
@@ -556,6 +562,7 @@ impl ProjectSearch {
             excerpts,
             pending_search: Default::default(),
             match_ranges: Default::default(),
+            confirmed_match_count: 0,
             active_query: None,
             last_search_query_text: None,
             search_id: 0,
@@ -586,6 +593,7 @@ impl ProjectSearch {
                 excerpts,
                 pending_search: Default::default(),
                 match_ranges: self.match_ranges.clone(),
+                confirmed_match_count: 0,
                 active_query: self.active_query.clone(),
                 last_search_query_text: self.last_search_query_text.clone(),
                 search_id: self.search_id,
@@ -669,6 +677,7 @@ impl ProjectSearch {
         if self.pending_search.is_none() {
             self.match_ranges
                 .retain(|range| snapshot.anchor_to_buffer_anchor(range.start).is_some());
+            self.confirmed_match_count = 0;
         }
 
         cx.notify();
@@ -703,6 +712,7 @@ impl ProjectSearch {
             .update(cx, |project, cx| project.search(query.clone(), cx));
         self.last_search_query_text = Some(query.as_str().to_string());
         self.search_id += 1;
+        self.confirmed_match_count = 0;
         self.active_query = Some(query);
         match mode {
             SearchMode::Manual => {
@@ -737,6 +747,7 @@ impl ProjectSearch {
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.pending_search = None;
         self.match_ranges.clear();
+        self.confirmed_match_count = 0;
         self.excerpts.update(cx, |excerpts, cx| excerpts.clear(cx));
         self.search_state = SearchState::Idle;
         self.phase = SearchPhase::Idle;
@@ -1002,12 +1013,24 @@ impl ReusedResults {
         Some(span)
     }
 
-    fn current_match_ranges(&self) -> Vec<Range<Anchor>> {
+    fn publish_batch(&self, project_search: &mut ProjectSearch) {
+        // A late or duplicate file can splice an earlier result into the confirmed prefix.
+        let prefix = if self.reported_out_of_order {
+            0
+        } else {
+            project_search.confirmed_match_count
+        };
         let suffix = self.previous_ranges.get(self.suffix_start..).unwrap_or(&[]);
-        let mut match_ranges = Vec::with_capacity(self.confirmed_ranges.len() + suffix.len());
-        match_ranges.extend_from_slice(&self.confirmed_ranges);
-        match_ranges.extend_from_slice(suffix);
-        match_ranges
+        project_search.match_ranges.truncate(prefix);
+        project_search
+            .match_ranges
+            .extend_from_slice(self.confirmed_ranges.get(prefix..).unwrap_or_default());
+        project_search.match_ranges.extend_from_slice(suffix);
+        project_search.confirmed_match_count = if self.reported_out_of_order {
+            0
+        } else {
+            self.confirmed_ranges.len()
+        };
     }
 
     fn finish(mut self, project_search: &mut ProjectSearch, cx: &mut Context<ProjectSearch>) {
@@ -1015,6 +1038,7 @@ impl ReusedResults {
             self.prune_stale_paths_before(None, excerpts, cx);
         });
         project_search.match_ranges = self.confirmed_ranges;
+        project_search.confirmed_match_count = 0;
     }
 }
 
@@ -1144,7 +1168,7 @@ async fn apply_reused_chunk(
                     batch_changed
                 });
                 if batch_changed {
-                    project_search.match_ranges = reused_results.current_match_ranges();
+                    reused_results.publish_batch(project_search);
                     cx.notify();
                 }
                 batch_changed
@@ -1784,7 +1808,7 @@ impl ProjectSearchView {
         subscriptions.push(
             cx.subscribe(&results_editor, |this, _, event: &EditorEvent, cx| {
                 if matches!(event, editor::EditorEvent::SelectionsChanged { .. }) {
-                    this.update_match_index(cx);
+                    this.update_match_index(false, cx);
                 }
                 // Reraise editor events for workspace item activation purposes
                 cx.emit(ViewEvent::EditorEvent(event.clone()));
@@ -1877,6 +1901,7 @@ impl ProjectSearchView {
             debounced_search: None,
             last_search_signature: None,
             search_result_files: Vec::new(),
+            grouped_prefix: None,
             active_file_index: None,
             file_list_scroll_handle: UniformListScrollHandle::new(),
             file_list_width_save: None,
@@ -2428,8 +2453,8 @@ impl ProjectSearchView {
 
     fn select_match(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.active_match_index {
-            let match_ranges = self.entity.read(cx).match_ranges.clone();
-            if match_ranges.is_empty() {
+            let match_ranges = &self.entity.read(cx).match_ranges;
+            if index >= match_ranges.len() {
                 return;
             }
 
@@ -2441,32 +2466,35 @@ impl ProjectSearchView {
                 return;
             }
 
-            let new_index = self.results_editor.update(cx, |editor, cx| {
-                editor.match_index_for_direction(
-                    &match_ranges,
-                    index,
-                    direction,
-                    1,
-                    SearchToken::default(),
-                    window,
-                    cx,
-                )
-            });
-
-            let range_to_select = match_ranges[new_index].clone();
-            self.results_editor.update(cx, |editor, cx| {
-                let range_to_select = editor.range_for_match(&range_to_select);
-                let autoscroll = if EditorSettings::get_global(cx).search.center_on_match {
-                    Autoscroll::center()
-                } else {
-                    Autoscroll::fit()
-                };
-                editor.unfold_ranges(std::slice::from_ref(&range_to_select), false, true, cx);
-                editor.change_selections(SelectionEffects::scroll(autoscroll), window, cx, |s| {
-                    s.select_ranges([range_to_select])
+            self.entity.update(cx, |model, cx| {
+                self.results_editor.update(cx, |editor, cx| {
+                    let new_index = editor.match_index_for_direction(
+                        &model.match_ranges,
+                        index,
+                        direction,
+                        1,
+                        SearchToken::default(),
+                        window,
+                        cx,
+                    );
+                    let Some(range) = model.match_ranges.get(new_index) else {
+                        return;
+                    };
+                    let range_to_select = editor.range_for_match(range);
+                    let autoscroll = if EditorSettings::get_global(cx).search.center_on_match {
+                        Autoscroll::center()
+                    } else {
+                        Autoscroll::fit()
+                    };
+                    editor.unfold_ranges(std::slice::from_ref(&range_to_select), false, true, cx);
+                    editor.change_selections(
+                        SelectionEffects::scroll(autoscroll),
+                        window,
+                        cx,
+                        |s| s.select_ranges([range_to_select]),
+                    );
                 });
             });
-            self.highlight_matches(&match_ranges, Some(new_index), cx);
         }
     }
 
@@ -2557,12 +2585,24 @@ impl ProjectSearchView {
         let search_pending = model.pending_search.is_some();
         let results_stale = search_pending && !model.results_refreshed;
         let preserve_view = phase == SearchPhase::Typing || results_stale;
-        let match_ranges = model.match_ranges.clone();
-        self.search_result_files = group_matches_by_file(&match_ranges);
+        let first_match = model.match_ranges.first().cloned();
+        let confirmed_prefix = self
+            .grouped_prefix
+            .filter(|(search_id, count)| {
+                *search_id == model.search_id && *count <= model.confirmed_match_count
+            })
+            .map_or(0, |(_, count)| count);
+        update_file_groups(
+            &mut self.search_result_files,
+            &model.match_ranges,
+            confirmed_prefix,
+        );
+        self.grouped_prefix = (model.confirmed_match_count > 0)
+            .then_some((model.search_id, model.confirmed_match_count));
         self.sync_search_results_status(cx);
 
         if phase == SearchPhase::Typing
-            && let Some(first_match) = match_ranges.first()
+            && let Some(first_match) = &first_match
         {
             self.results_editor.update(cx, |editor, cx| {
                 let range_to_select = editor.range_for_match(first_match);
@@ -2577,7 +2617,7 @@ impl ProjectSearchView {
             });
         }
 
-        if match_ranges.is_empty() {
+        if first_match.is_none() {
             self.active_match_index = None;
             self.active_file_index = None;
             if !results_stale {
@@ -2589,8 +2629,7 @@ impl ProjectSearchView {
                 });
             }
         } else {
-            self.active_match_index = Some(0);
-            self.update_match_index(cx);
+            self.update_match_index(true, cx);
             // While typing, do not advance `search_id` either: the old results are still on screen,
             // so a premature bump would make the eventual confirmed swap look like a stale search
             // and skip selecting/scrolling to the first match.
@@ -2602,8 +2641,8 @@ impl ProjectSearchView {
                     self.file_list_scroll_handle
                         .scroll_to_item(0, ScrollStrategy::Top);
                     self.results_editor.update(cx, |editor, cx| {
-                        let range_to_select = match_ranges
-                            .first()
+                        let range_to_select = first_match
+                            .as_ref()
                             .map(|range| editor.range_for_match(range));
                         editor.change_selections(Default::default(), window, cx, |s| {
                             s.select_ranges(range_to_select)
@@ -2631,7 +2670,7 @@ impl ProjectSearchView {
         }
     }
 
-    fn update_match_index(&mut self, cx: &mut Context<Self>) {
+    fn update_match_index(&mut self, matches_changed: bool, cx: &mut Context<Self>) {
         let results_editor = self.results_editor.read(cx);
         let newest_anchor = results_editor.selections.newest_anchor().head();
         let buffer_snapshot = results_editor.buffer().read(cx).snapshot(cx);
@@ -2643,7 +2682,9 @@ impl ProjectSearchView {
                 &buffer_snapshot,
             );
 
-            self.highlight_matches(&this.match_ranges, new_index, cx);
+            if matches_changed || self.active_match_index != new_index {
+                self.highlight_matches(&this.match_ranges, new_index, cx);
+            }
             new_index
         });
 
@@ -2657,18 +2698,29 @@ impl ProjectSearchView {
     /// Follows the results editor's cursor: the active file is the one the cursor is in, or the
     /// one holding the active match while the cursor is outside every file (before the first one).
     fn update_active_file(&mut self, cursor_buffer_id: Option<BufferId>, cx: &mut Context<Self>) {
+        let files = &self.search_result_files;
+        let match_file = self.active_match_index.and_then(|match_index| {
+            let index = files.partition_point(|file| file.match_indices.end <= match_index);
+            files
+                .get(index)?
+                .match_indices
+                .contains(&match_index)
+                .then_some(index)
+        });
+        // Beyond a file's last match the active match belongs to the next file.
         let active_file_index = cursor_buffer_id
             .and_then(|buffer_id| {
-                self.search_result_files
-                    .iter()
-                    .position(|file| file.buffer_id == buffer_id)
+                let in_buffer = |index: &usize| {
+                    files
+                        .get(*index)
+                        .is_some_and(|file| file.buffer_id == buffer_id)
+                };
+                match_file
+                    .filter(in_buffer)
+                    .or_else(|| match_file?.checked_sub(1).filter(in_buffer))
+                    .or_else(|| files.iter().position(|file| file.buffer_id == buffer_id))
             })
-            .or_else(|| {
-                let match_index = self.active_match_index?;
-                self.search_result_files
-                    .iter()
-                    .position(|file| file.match_indices.contains(&match_index))
-            });
+            .or(match_file);
         if self.active_file_index != active_file_index {
             self.active_file_index = active_file_index;
             if let Some(index) = active_file_index {
@@ -2726,7 +2778,7 @@ impl ProjectSearchView {
                 |selections| selections.select_ranges([range_to_select]),
             );
         });
-        self.update_match_index(cx);
+        self.update_match_index(false, cx);
         if open_file {
             self.results_editor.update(cx, |editor, cx| {
                 editor.open_excerpts(&OpenExcerpts, window, cx);
@@ -2797,19 +2849,56 @@ impl ProjectSearchView {
             (count, true) => format!("{count}+ files"),
         };
         let view_id = cx.entity_id();
+        let previous_file = self
+            .active_file_index
+            .and_then(|index| index.checked_sub(1));
+        let next_file = self
+            .active_file_index
+            .map(|index| index + 1)
+            .filter(|index| *index < file_count);
 
         let header = h_flex()
             .h_7()
             .flex_none()
             .pl_2()
             .pr_1()
-            .justify_between()
             .border_b_1()
             .border_color(colors.border_variant)
             .child(
-                Label::new(file_count_label)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
+                div().flex_1().min_w_0().child(
+                    Label::new(file_count_label)
+                        .size(LabelSize::Small)
+                        .weight(gpui::FontWeight::MEDIUM)
+                        .truncate(),
+                ),
+            )
+            .children(
+                [
+                    (
+                        "previous-result-file",
+                        IconName::ChevronUp,
+                        "Previous File",
+                        previous_file,
+                    ),
+                    (
+                        "next-result-file",
+                        IconName::ChevronDown,
+                        "Next File",
+                        next_file,
+                    ),
+                ]
+                .into_iter()
+                .map(|(id, icon, tooltip, index)| {
+                    IconButton::new(id, icon)
+                        .icon_size(IconSize::Small)
+                        .disabled(index.is_none())
+                        .tooltip(Tooltip::text(tooltip))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            if let Some(index) = index {
+                                this.select_search_result_file(index, false, window, cx);
+                            }
+                        }))
+                }),
             )
             .child(
                 IconButton::new("project-search-hide-file-list", IconName::Close)
@@ -2824,8 +2913,16 @@ impl ProjectSearchView {
             "project-search-file-list",
             file_count,
             cx.processor(|this, range: Range<usize>, _window, cx| {
+                let include_root = this
+                    .entity
+                    .read(cx)
+                    .project
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .nth(1)
+                    .is_some();
                 range
-                    .map(|index| this.render_file_list_entry(index, cx))
+                    .map(|index| this.render_file_list_entry(index, include_root, cx))
                     .collect::<Vec<_>>()
             }),
         )
@@ -2869,13 +2966,16 @@ impl ProjectSearchView {
             .into_any_element()
     }
 
-    fn render_file_list_entry(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_file_list_entry(
+        &self,
+        index: usize,
+        include_root: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(file) = self.search_result_files.get(index) else {
             return div().into_any_element();
         };
         let colors = cx.theme().colors();
-        let project = self.entity.read(cx).project.read(cx);
-        let include_root = project.visible_worktrees(cx).count() > 1;
         let buffer = self
             .entity
             .read(cx)
@@ -2926,38 +3026,60 @@ impl ProjectSearchView {
         h_flex()
             .id(("project-search-file", index))
             .w_full()
-            .h_6()
+            .h_10()
             .px_2()
-            .gap_1p5()
+            .gap_2()
+            .border_l_2()
+            .border_color(gpui::transparent_black())
             .cursor_pointer()
-            .when(is_active, |row| row.bg(colors.element_selected))
-            .hover(|row| row.bg(colors.element_hover))
+            .when(is_active, |row| {
+                row.bg(colors.element_selected)
+                    .border_color(colors.text_accent)
+            })
+            .when(!is_active, |row| {
+                row.hover(|row| row.bg(colors.element_hover))
+            })
             .child(icon)
             .child(
-                h_flex()
+                v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_1p5()
+                    .gap_1()
                     .overflow_hidden()
                     .child(
-                        div()
-                            .flex_none()
-                            .max_w(relative(0.75))
-                            .child(Label::new(file_name).size(LabelSize::Small).truncate()),
+                        Label::new(file_name)
+                            .line_height_style(LineHeightStyle::UiLabel)
+                            .when(is_active, |label| label.weight(gpui::FontWeight::SEMIBOLD))
+                            .truncate_middle(),
                     )
                     .children(directory.map(|directory| {
-                        div().flex_1().min_w_0().child(
-                            Label::new(directory)
-                                .size(LabelSize::Small)
-                                .color(Color::Muted)
-                                .truncate_start(),
-                        )
+                        Label::new(directory)
+                            .size(LabelSize::Small)
+                            .line_height_style(LineHeightStyle::UiLabel)
+                            .color(Color::Muted)
+                            .truncate_start()
                     })),
             )
             .child(
-                Label::new(match_count.to_string())
-                    .size(LabelSize::XSmall)
-                    .color(Color::Muted),
+                h_flex()
+                    .flex_none()
+                    .rounded_sm()
+                    .px_1p5()
+                    .bg(if is_active {
+                        colors.text_accent.opacity(0.12)
+                    } else {
+                        colors.element_background
+                    })
+                    .child(
+                        Label::new(match_count.to_string())
+                            .size(LabelSize::Small)
+                            .weight(gpui::FontWeight::MEDIUM)
+                            .color(if is_active {
+                                Color::Accent
+                            } else {
+                                Color::Muted
+                            }),
+                    ),
             )
             .tooltip(move |_, cx| {
                 Tooltip::with_meta(
@@ -7617,6 +7739,25 @@ pub mod tests {
 
         search_view
             .update(cx, |view, window, cx| {
+                view.results_editor.update(cx, |editor, cx| {
+                    let after_last_match = BufferPoint::new(0, 33);
+                    editor.change_selections(Default::default(), window, cx, |selections| {
+                        selections.select_ranges([after_last_match..after_last_match])
+                    });
+                });
+            })
+            .unwrap();
+        cx.background_executor.run_until_parked();
+        search_view
+            .update(cx, |view, _, cx| {
+                assert_eq!(cursor_file_name(view, cx), "four.rs");
+                assert_eq!(view.active_match_index, Some(2));
+                assert_eq!(view.active_file_index, Some(0));
+            })
+            .unwrap();
+
+        search_view
+            .update(cx, |view, window, cx| {
                 view.select_search_result_file(4, false, window, cx)
             })
             .unwrap();
@@ -9775,6 +9916,16 @@ pub mod tests {
             vec!["file_000.txt"],
             "narrowing must prune the stale files across all foreground batches"
         );
+
+        perform_incremental_search(search_view, "needle", cx);
+        search_view
+            .update(cx, |view, window, cx| {
+                assert_eq!(view.search_result_files.len(), 70);
+                view.select_search_result_file(69, false, window, cx);
+                assert_eq!(view.active_file_index, Some(69));
+                assert_eq!(view.active_match_index, Some(69));
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -10065,6 +10216,11 @@ pub mod tests {
         )
         .await
         .expect("the search entity is alive");
+        assert_eq!(
+            match_texts(&search, cx),
+            vec!["needle_aa", "needle_zz"],
+            "the late file must appear in order while the stream is still open"
+        );
         apply_reused_chunk(
             &weak_search,
             vec![(buffer_zzz, vec![range_zzz])],

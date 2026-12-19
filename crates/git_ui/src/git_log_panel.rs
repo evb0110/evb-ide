@@ -32,6 +32,7 @@ pub fn register(workspace: &mut Workspace) {
 pub struct GitLogPanel {
     workspace: WeakEntity<Workspace>,
     git_store: Entity<GitStore>,
+    active: bool,
     graph: Option<Entity<GitGraph>>,
     focus_handle: FocusHandle,
     position: DockPosition,
@@ -57,12 +58,13 @@ impl GitLogPanel {
                 &git_store,
                 window,
                 |this: &mut Self, _, event: &GitStoreEvent, window, cx| {
-                    if matches!(event, GitStoreEvent::ActiveRepositoryChanged(_)) {
+                    if this.active && matches!(event, GitStoreEvent::ActiveRepositoryChanged(_)) {
                         this.follow_active_repository(window, cx);
                     }
                 },
             );
-            let mut panel = Self {
+            Self {
+                active: false,
                 workspace,
                 git_store,
                 graph: None,
@@ -72,9 +74,7 @@ impl GitLogPanel {
                 write_task: None,
                 _subscription: subscription,
                 _graph_subscription: None,
-            };
-            panel.follow_active_repository(window, cx);
-            panel
+            }
         })
     }
 
@@ -236,6 +236,13 @@ impl Panel for GitLogPanel {
 
     fn toggle_action(&self) -> Box<dyn Action> {
         Box::new(ToggleFocus)
+    }
+
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = active;
+        if active {
+            self.follow_active_repository(window, cx);
+        }
     }
 
     fn activation_priority(&self) -> u32 {

@@ -18,10 +18,14 @@ endorsed by Zed Industries or JetBrains.
 
 - IntelliJ Light and Dark themes, JetBrains file icons, JetBrains Mono, and
   the JetBrains keymap, configured out of the box.
+- Go to File in the title bar or with double Shift, and Find in Files
+  with a navigable list of matching files, folders, and match counts.
 - A title-bar run configuration picker for package.json scripts, Composer
   scripts, and Zed tasks, with Run, Debug for Node.js, Rerun, and Stop.
 - A Git Log tool window with a branches tree, filters, commit operations,
-  compact blame annotations, and Commit and Push.
+  compact blame annotations, and Commit and Push. Select lines in a local
+  Git file, right-click, and choose **Show History for Selection** to see
+  who changed those lines and compare revisions.
 - Vue, TypeScript, PHP, and Blade defaults, including fixes to language-server
   completion and rename behavior.
 - Separate application identity and settings, so EVB IDE can run alongside Zed.
