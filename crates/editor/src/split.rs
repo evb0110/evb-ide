@@ -540,6 +540,7 @@ pub struct SplittableEditor {
     searched_side: Option<SplitSide>,
     /// The preferred diff style.
     diff_view_style: DiffViewStyle,
+    fixed_split: bool,
     /// True when the current width is below the minimum threshold for split
     /// mode, regardless of the current diff view style setting.
     too_narrow_for_split: bool,
@@ -610,6 +611,27 @@ impl SplittableEditor {
         } else {
             &self.rhs_editor
         }
+    }
+
+    /// For previews whose parent provides a separate unified representation and owns the switch.
+    pub fn new_fixed_split(
+        multibuffer: Entity<MultiBuffer>,
+        project: Entity<Project>,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut editor = Self::new(
+            DiffViewStyle::Split,
+            multibuffer,
+            project,
+            workspace,
+            window,
+            cx,
+        );
+        editor.fixed_split = true;
+        editor.split(window, cx);
+        editor
     }
 
     pub fn new(
@@ -691,6 +713,7 @@ impl SplittableEditor {
         let split_state = cx.new(|cx| SplitEditorState::new(cx));
         Self {
             diff_view_style: style,
+            fixed_split: false,
             rhs_editor,
             rhs_multibuffer,
             lhs: None,
@@ -1016,6 +1039,9 @@ impl SplittableEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.fixed_split {
+            return;
+        }
         match self.diff_view_style {
             DiffViewStyle::Unified => {
                 self.diff_view_style = DiffViewStyle::Split;
@@ -1390,6 +1416,9 @@ impl SplittableEditor {
 
     fn width_changed(&mut self, width: Pixels, window: &mut Window, cx: &mut Context<Self>) {
         self.last_width = Some(width);
+        if self.fixed_split {
+            return;
+        }
 
         let min_ems = EditorSettings::get_global(cx).minimum_split_diff_width;
 

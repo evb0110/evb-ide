@@ -27,7 +27,7 @@ endorsed by Zed Industries or JetBrains.
 - A Git Log tool window with a branches tree, filters, commit operations,
   compact blame annotations, and Commit and Push. Select lines in a local
   Git file, right-click, and choose **Show History for Selection** to see
-  who changed those lines and compare revisions.
+  who changed those lines and compare revisions in a unified diff or side by side.
 - Vue, TypeScript, PHP, and Blade defaults, including fixes to language-server
   completion and rename behavior.
 - Separate application identity and settings, so EVB IDE can run alongside Zed.

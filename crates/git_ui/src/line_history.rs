@@ -1,7 +1,11 @@
 mod loader;
 
 use crate::commit_view::CommitView;
-use editor::{Editor, SoftWrap, actions::ToggleSoftWrap};
+use buffer_diff::BufferDiff;
+use editor::{
+    Editor, HiddenDiffHunkRenderer, MultiBuffer, SoftWrap, SplittableEditor, ToggleSplitDiff,
+    actions::ToggleSoftWrap,
+};
 use gpui::{
     App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
     ScrollStrategy, Task, UniformListScrollHandle, WeakEntity, Window, uniform_list,
@@ -107,11 +111,18 @@ pub(super) fn open(
             selected: 0,
             scroll: UniformListScrollHandle::new(),
             patch: None,
+            split: None,
             wrap_toggled: false,
             _load: task,
         }
     });
     workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
+}
+
+enum SplitPreview {
+    Loading { _task: Task<()> },
+    Ready(Entity<SplittableEditor>),
+    Unavailable,
 }
 
 struct LineHistory {
@@ -126,6 +137,7 @@ struct LineHistory {
     selected: usize,
     scroll: UniformListScrollHandle,
     patch: Option<Entity<Editor>>,
+    split: Option<SplitPreview>,
     wrap_toggled: bool,
     _load: Task<()>,
 }
@@ -189,7 +201,89 @@ impl LineHistory {
             highlight_patch(&mut editor, &revision.patch, cx);
             editor
         }));
+        if self.split.is_some() {
+            self.prepare_split(window, cx);
+        }
         cx.notify();
+    }
+
+    fn set_split(&mut self, split: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if split == self.split.is_some() {
+            return;
+        }
+        self.focus.focus(window, cx);
+        if split {
+            self.prepare_split(window, cx);
+        } else {
+            self.split = None;
+        }
+        cx.notify();
+    }
+
+    fn toggle_split(&mut self, _: &ToggleSplitDiff, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.set_split(self.split.is_none(), window, cx);
+    }
+
+    fn prepare_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(revision) = self
+            .history
+            .as_ref()
+            .and_then(|history| history.commits.get(self.selected))
+        else {
+            return;
+        };
+        let Some((before, after)) = split_patch(&revision.patch) else {
+            self.split = Some(SplitPreview::Unavailable);
+            return;
+        };
+        let buffer = cx.new(|cx| {
+            let mut buffer = Buffer::local(after, cx);
+            buffer.set_capability(language::Capability::ReadOnly, cx);
+            buffer
+        });
+        let snapshot = buffer.read(cx).text_snapshot();
+        let diff = cx.new(|cx| BufferDiff::new(&snapshot, None, None, cx));
+        let update = diff.update(cx, |diff, cx| {
+            diff.set_base_text(Some(before.into()), snapshot, cx)
+        });
+        // Replacing this task cancels a pending comparison if the user picks another commit.
+        let task = cx.spawn_in(window, async move |view, cx| {
+            update.await;
+            view.update_in(cx, |view, window, cx| {
+                let Some(workspace) = view.workspace.upgrade() else {
+                    return;
+                };
+                let project = workspace.read(cx).project().clone();
+                let multibuffer = cx.new(|cx| {
+                    let mut multibuffer = MultiBuffer::singleton(buffer, cx);
+                    multibuffer.add_diff(diff, cx);
+                    multibuffer
+                });
+                let split = cx.new(|cx| {
+                    let split = SplittableEditor::new_fixed_split(
+                        multibuffer,
+                        project,
+                        workspace,
+                        window,
+                        cx,
+                    );
+                    split.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
+                    split.update_editors(cx, |editor, cx| {
+                        editor.set_read_only(true);
+                        editor.set_show_gutter(false, cx);
+                        editor.set_show_wrap_guides(false, cx);
+                        editor.set_show_indent_guides(false, cx);
+                    });
+                    split
+                });
+                view.split = Some(SplitPreview::Ready(split));
+                view.sync_split_wrap(cx);
+                cx.notify();
+            })
+            .log_err();
+        });
+        self.split = Some(SplitPreview::Loading { _task: task });
     }
 
     fn toggle_wrap(
@@ -204,7 +298,24 @@ impl LineHistory {
         if let Some(patch) = &self.patch {
             patch.update(cx, |editor, cx| editor.toggle_soft_wrap(action, window, cx));
         }
+        self.sync_split_wrap(cx);
         cx.notify();
+    }
+
+    fn sync_split_wrap(&self, cx: &mut Context<Self>) {
+        use language::language_settings::SoftWrap as WrapSetting;
+
+        // The unified editor can have language-specific Diff settings.
+        if let (Some(patch), Some(SplitPreview::Ready(split))) = (&self.patch, &self.split) {
+            let mode = match patch.read(cx).soft_wrap_mode(cx) {
+                SoftWrap::None => WrapSetting::None,
+                SoftWrap::Bounded(_) => WrapSetting::Bounded,
+                SoftWrap::EditorWidth | SoftWrap::GitDiff => WrapSetting::EditorWidth,
+            };
+            split.update(cx, |split, cx| {
+                split.update_editors(cx, |editor, cx| editor.set_soft_wrap_mode(mode, cx));
+            });
+        }
     }
 
     fn open_commit(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -303,6 +414,43 @@ impl LineHistory {
     }
 }
 
+fn split_patch(patch: &str) -> Option<(String, String)> {
+    // A partial hunk could make missing additions look like deletions.
+    if patch.ends_with("\n… Patch truncated") {
+        return None;
+    }
+    let mut before = String::new();
+    let mut after = String::new();
+    let mut lines = patch
+        .lines()
+        .skip_while(|line| !line.starts_with("@@ "))
+        .peekable();
+    lines.peek()?;
+    while let Some(line) = lines.next() {
+        // Retain the original file coordinates, including gaps between disjoint hunks.
+        let (left, right) = if line.starts_with("@@ ") {
+            (Some(line), Some(line))
+        } else if let Some(text) = line.strip_prefix('-') {
+            (Some(text), None)
+        } else if let Some(text) = line.strip_prefix('+') {
+            (None, Some(text))
+        } else {
+            let text = line.strip_prefix(' ')?;
+            (Some(text), Some(text))
+        };
+        let no_newline = lines.next_if(|line| line.starts_with("\\ ")).is_some();
+        for (side, text) in [(&mut before, left), (&mut after, right)] {
+            if let Some(text) = text {
+                side.push_str(text);
+                if !no_newline {
+                    side.push('\n');
+                }
+            }
+        }
+    }
+    Some((before, after))
+}
+
 fn highlight_patch(editor: &mut Editor, patch: &str, cx: &mut Context<Editor>) {
     struct Added;
     struct Removed;
@@ -352,6 +500,7 @@ impl Render for LineHistory {
             .size_full()
             .track_focus(&self.focus)
             .capture_action(cx.listener(Self::toggle_wrap))
+            .capture_action(cx.listener(Self::toggle_split))
             .on_key_down(cx.listener(Self::key_down))
             .bg(colors.editor_background);
         let Some(history) = &self.history else {
@@ -369,6 +518,22 @@ impl Render for LineHistory {
         } else {
             format!("{count} commits")
         };
+        let layout_controls = h_flex()
+            .gap_1()
+            .child(
+                IconButton::new("line-history-unified", IconName::DiffUnified)
+                    .aria_label("Unified")
+                    .toggle_state(self.split.is_none())
+                    .tooltip(Tooltip::text("Unified"))
+                    .on_click(cx.listener(|view, _, window, cx| view.set_split(false, window, cx))),
+            )
+            .child(
+                IconButton::new("line-history-split", IconName::DiffSplit)
+                    .aria_label("Split")
+                    .toggle_state(self.split.is_some())
+                    .tooltip(Tooltip::text("Split Side by Side"))
+                    .on_click(cx.listener(|view, _, window, cx| view.set_split(true, window, cx))),
+            );
         let header = h_flex()
             .h_9()
             .flex_none()
@@ -387,6 +552,7 @@ impl Render for LineHistory {
                     .truncate_start()
                     .flex_1(),
             )
+            .child(layout_controls)
             .when_some(self.patch.as_ref(), |header, patch| {
                 let wrapped = matches!(
                     patch.read(cx).soft_wrap_mode(cx),
@@ -460,15 +626,24 @@ impl Render for LineHistory {
                 .track_scroll(&self.scroll)
                 .flex_1(),
             );
-        root.child(header).child(
-            h_flex().flex_1().min_h_0().child(sidebar).child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .children(self.patch.clone()),
-            ),
-        )
+        root.child(header)
+            .child(h_flex().flex_1().min_h_0().child(sidebar).child(
+                v_flex().flex_1().min_w_0().h_full().map(|body| {
+                    match &self.split {
+                        Some(SplitPreview::Ready(split)) => body.child(split.clone()),
+                        Some(SplitPreview::Loading { .. }) => body
+                            .p_2()
+                            .child(Label::new("Comparing lines…").color(Color::Muted)),
+                        Some(SplitPreview::Unavailable) => body
+                            .child(
+                                Label::new("Incomplete patch. Showing unified view.")
+                                    .color(Color::Muted),
+                            )
+                            .children(self.patch.clone()),
+                        None => body.children(self.patch.clone()),
+                    }
+                }),
+            ))
     }
 }
 
@@ -586,7 +761,63 @@ mod tests {
         );
         cx.dispatch_action(ToggleSoftWrap);
         assert!(cx.update(|_, cx| matches!(patch.read(cx).soft_wrap_mode(cx), SoftWrap::None)));
+        let ready_split = |cx: &App| match &view.read(cx).split {
+            Some(SplitPreview::Ready(split)) => Some(split.clone()),
+            Some(SplitPreview::Loading { .. }) => None,
+            _ => panic!("expected a split comparison"),
+        };
+        let split_button = cx.debug_bounds("ICON-DiffSplit").expect("split button");
+        cx.simulate_click(split_button.center(), Default::default());
+        let split = wait_for(cx, ready_split);
+        cx.update(|_, cx| {
+            let split = split.read(cx);
+            let before = split.lhs_editor().expect("left pane").read(cx);
+            let after = split.rhs_editor().read(cx);
+            for editor in [before, after] {
+                assert!(editor.read_only(cx));
+                assert!(matches!(editor.soft_wrap_mode(cx), SoftWrap::None));
+            }
+            let left = before.buffer().read(cx).snapshot(cx).text();
+            let right = after.buffer().read(cx).snapshot(cx).text();
+            assert!(
+                left.contains("original") && !left.contains("updated"),
+                "{left}"
+            );
+            assert!(
+                right.contains("updated") && !right.contains("original"),
+                "{right}"
+            );
+        });
         cx.simulate_keystrokes("down");
+        let split = wait_for(cx, ready_split);
+        cx.update(|window, cx| {
+            let split = split.read(cx);
+            let after = split.rhs_editor().read(cx);
+            let text = after.buffer().read(cx).snapshot(cx).text();
+            assert!(
+                text.contains("original") && !text.contains("updated"),
+                "{text}"
+            );
+            after.focus_handle(cx).focus(window, cx);
+        });
+        cx.dispatch_action(ToggleSoftWrap);
+        cx.update(|_, cx| {
+            let split = split.read(cx);
+            for editor in [split.lhs_editor().expect("left pane"), split.rhs_editor()] {
+                assert!(matches!(
+                    editor.read(cx).soft_wrap_mode(cx),
+                    SoftWrap::EditorWidth
+                ));
+            }
+        });
+        cx.dispatch_action(ToggleSoftWrap);
+        let unified_button = cx.debug_bounds("ICON-DiffUnified").expect("unified button");
+        cx.simulate_click(unified_button.center(), Default::default());
+        assert!(cx.update(|_, cx| view.read(cx).split.is_none()));
+        cx.dispatch_action(ToggleSplitDiff);
+        cx.dispatch_action(ToggleSplitDiff);
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| view.read(cx).split.is_none()));
         cx.update(|_, cx| {
             let view = view.read(cx);
             let earlier = view.patch.as_ref().expect("earlier revision");
@@ -611,6 +842,16 @@ mod tests {
         assert!(
             cx.update(|_, cx| matches!(earlier.read(cx).soft_wrap_mode(cx), SoftWrap::EditorWidth))
         );
+    }
+
+    #[test]
+    fn split_preserves_context_and_coordinates_across_hunks() {
+        let patch = "--- a/file\n+++ b/file\n@@ -2,2 +2,2 @@\n shared\n---old\n+++néw\n@@ -9 +9 @@\n-x\n+y\n\\ No newline at end of file";
+        let (before, after) = split_patch(patch).expect("two hunks");
+        assert_eq!(before, "@@ -2,2 +2,2 @@\nshared\n--old\n@@ -9 +9 @@\nx\n");
+        assert_eq!(after, "@@ -2,2 +2,2 @@\nshared\n++néw\n@@ -9 +9 @@\ny");
+        assert!(split_patch(&format!("{patch}\n… Patch truncated")).is_none());
+        assert!(split_patch("--- a/file\n+++ b/file").is_none());
     }
 
     #[test]

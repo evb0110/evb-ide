@@ -130,7 +130,10 @@
     </p>
     <p>
       Select lines in a local Git file, right-click and choose <strong>Show History for Selection</strong>.
-      Click a commit or use the arrow keys to see what changed in those lines. Choose <strong>Open Commit</strong>
+      Click a commit or use the arrow keys to see what changed in those lines. Next to the wrap button, choose
+      <strong>Unified</strong> for a single diff or <strong>Split Side by Side</strong> for the previous text on
+      the left and the selected revision on the right. The tab keeps your layout as you browse commits.
+      Truncated patches appear in unified view. Choose <strong>Open Commit</strong>
       to see the whole change. With no selection, <strong>Show History for Line</strong> follows the line under
       the cursor.
     </p>
