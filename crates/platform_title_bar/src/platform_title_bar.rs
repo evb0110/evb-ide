@@ -11,11 +11,10 @@ use settings::Settings;
 use smallvec::SmallVec;
 use std::mem;
 use ui::{
-    KeyBinding, Tooltip,
     prelude::*,
     utils::{TRAFFIC_LIGHT_PADDING, platform_title_bar_height},
 };
-use workspace::{MultiWorkspace, SidebarRenderState, SidebarSide, ToggleFileFinder};
+use workspace::{MultiWorkspace, SidebarRenderState, SidebarSide};
 
 use crate::{
     platforms::{platform_linux, platform_windows},
@@ -204,43 +203,6 @@ pub fn render_right_window_controls(
     }
 }
 
-fn file_finder_button(window: &Window, cx: &App) -> impl IntoElement + use<> {
-    let width = window.viewport_size().width;
-    let action = ToggleFileFinder::default();
-    let tooltip = Tooltip::for_action_title("Go to File", &action);
-    let open = move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
-        cx.stop_propagation();
-        window.dispatch_action(Box::new(ToggleFileFinder::default()), cx);
-    };
-    let button = if width < px(800.) {
-        IconButton::new("go-to-file", IconName::MagnifyingGlass)
-            .aria_label("Go to File")
-            .tooltip(tooltip)
-            .on_click(open)
-            .into_any_element()
-    } else {
-        Button::new("go-to-file", "Go to File")
-            .style(ButtonStyle::Outlined)
-            .label_size(LabelSize::Small)
-            .start_icon(
-                Icon::new(IconName::MagnifyingGlass)
-                    .size(IconSize::Small)
-                    .color(Color::Muted),
-            )
-            .when(width >= px(1040.), |button| {
-                button.key_binding(KeyBinding::for_action(&action, cx).color(Color::Muted))
-            })
-            .tooltip(tooltip)
-            .on_click(open)
-            .into_any_element()
-    };
-    h_flex()
-        .flex_none()
-        .pr_2()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(button)
-}
-
 impl Render for PlatformTitleBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let supported_controls = window.window_controls();
@@ -357,9 +319,6 @@ impl Render for PlatformTitleBar {
                     .w_full()
                     .children(children),
             )
-            .when(self.multi_workspace.is_some(), |title_bar| {
-                title_bar.child(file_finder_button(window, cx))
-            })
             .when(
                 !window.is_fullscreen() && !window.is_simple_fullscreen(),
                 |title_bar| {

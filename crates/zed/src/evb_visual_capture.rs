@@ -201,7 +201,7 @@ const { pending, refresh } = await useFetch('/api/trip', { query: { id: 'alps' }
         ])?;
         std::fs::write(
             &file,
-            text.replace("Trip not found", "This trip is unavailable"),
+            text.replace("Trip not found", "This trip is unavailable. Check the link and make sure you are signed in with the account that received the invitation. If you still cannot open the trip, ask the owner to share it with you again."),
         )?;
         git(&["commit", "-qam", "Clarify the trip error message"])?;
     }
@@ -396,6 +396,17 @@ mod capture {
                     workspace.active_item_as::<editor::Editor>(cx)
                 })
                 .context("fixture editor")?;
+            for wrapped in [true, false] {
+                anyhow::ensure!(
+                    editor.read_with(&mut cx, |editor, cx| matches!(
+                        editor.soft_wrap_mode(cx),
+                        editor::SoftWrap::EditorWidth
+                    )) == wrapped,
+                    "unexpected editor wrap mode"
+                );
+                cx.dispatch_action(any_window, editor::actions::ToggleSoftWrap);
+                settle(&mut cx, 5);
+            }
             cx.update_window(any_window, |_, window, cx| {
                 editor.update(cx, |editor, cx| {
                     editor.change_selections(Default::default(), window, cx, |selections| {
@@ -411,6 +422,12 @@ mod capture {
             cx.simulate_click(any_window, point(px(503.), px(804.)), Default::default());
             wait_real_time(&mut cx, Duration::from_secs(2));
             save(&mut cx, any_window, &output_dir, "line-history-latest")?;
+            cx.simulate_click(any_window, point(px(1268.), px(75.)), Default::default());
+            settle(&mut cx, 5);
+            save(&mut cx, any_window, &output_dir, "line-history-unwrapped")?;
+            cx.dispatch_action(any_window, editor::actions::ToggleSoftWrap);
+            settle(&mut cx, 5);
+            save(&mut cx, any_window, &output_dir, "line-history-rewrapped")?;
             let title = workspace.read_with(&mut cx, |workspace, cx| {
                 workspace
                     .active_item(cx)

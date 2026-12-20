@@ -69,6 +69,11 @@
       button to show the file, or set <code>project_panel.auto_reveal_entries</code> to <code>true</code>. Click a part of
       the path above the editor to show it in the tree; right-click it to copy the file's full path.
     </p>
+    <p>
+      Press <kbd>Shift</kbd> twice to open <strong>Go to File</strong>. Long lines wrap to fit the editor by default.
+      Choose <strong>View › Toggle Line Wrap</strong> to switch wrapping for the current editor.
+      Line history also has a wrap button in its toolbar. Your choice stays in effect as you browse commits in that tab.
+    </p>
     <table>
       <thead>
         <tr>

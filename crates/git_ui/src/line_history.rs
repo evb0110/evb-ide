@@ -1,7 +1,7 @@
 mod loader;
 
 use crate::commit_view::CommitView;
-use editor::Editor;
+use editor::{Editor, SoftWrap, actions::ToggleSoftWrap};
 use gpui::{
     App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
     ScrollStrategy, Task, UniformListScrollHandle, WeakEntity, Window, uniform_list,
@@ -107,6 +107,7 @@ pub(super) fn open(
             selected: 0,
             scroll: UniformListScrollHandle::new(),
             patch: None,
+            wrap_toggled: false,
             _load: task,
         }
     });
@@ -125,6 +126,7 @@ struct LineHistory {
     selected: usize,
     scroll: UniformListScrollHandle,
     patch: Option<Entity<Editor>>,
+    wrap_toggled: bool,
     _load: Task<()>,
 }
 
@@ -181,9 +183,27 @@ impl LineHistory {
             editor.set_show_gutter(false, cx);
             editor.set_show_wrap_guides(false, cx);
             editor.set_show_indent_guides(false, cx);
+            if self.wrap_toggled {
+                editor.toggle_soft_wrap(&ToggleSoftWrap, window, cx);
+            }
             highlight_patch(&mut editor, &revision.patch, cx);
             editor
         }));
+        cx.notify();
+    }
+
+    fn toggle_wrap(
+        &mut self,
+        action: &ToggleSoftWrap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The commit list holds focus during keyboard navigation, and each revision gets a new editor.
+        cx.stop_propagation();
+        self.wrap_toggled = !self.wrap_toggled;
+        if let Some(patch) = &self.patch {
+            patch.update(cx, |editor, cx| editor.toggle_soft_wrap(action, window, cx));
+        }
         cx.notify();
     }
 
@@ -298,14 +318,15 @@ fn highlight_patch(editor: &mut Editor, patch: &str, cx: &mut Context<Editor>) {
         let Some(sign @ (b'+' | b'-')) = line.as_bytes().first().copied() else {
             continue;
         };
-        let mut last = start;
-        while let Some((index, _)) =
+        // Include every wrapped display row of the final line in this run.
+        let mut end = Point::new(start as u32, line.len() as u32);
+        while let Some((index, line)) =
             lines.next_if(|(_, line)| line.as_bytes().first() == Some(&sign))
         {
-            last = index;
+            end = Point::new(index as u32, line.len() as u32);
         }
         let start = snapshot.anchor_before(Point::new(start as u32, 0));
-        let end = snapshot.anchor_after(Point::new(last as u32, 1));
+        let end = snapshot.anchor_after(end);
         if sign == b'+' {
             editor.highlight_rows::<Added>(
                 start..end,
@@ -330,6 +351,7 @@ impl Render for LineHistory {
         let root = v_flex()
             .size_full()
             .track_focus(&self.focus)
+            .capture_action(cx.listener(Self::toggle_wrap))
             .on_key_down(cx.listener(Self::key_down))
             .bg(colors.editor_background);
         let Some(history) = &self.history else {
@@ -365,6 +387,26 @@ impl Render for LineHistory {
                     .truncate_start()
                     .flex_1(),
             )
+            .when_some(self.patch.as_ref(), |header, patch| {
+                let wrapped = matches!(
+                    patch.read(cx).soft_wrap_mode(cx),
+                    SoftWrap::EditorWidth | SoftWrap::Bounded(_)
+                );
+                let label = if wrapped {
+                    "Turn Line Wrap Off"
+                } else {
+                    "Turn Line Wrap On"
+                };
+                header.child(
+                    IconButton::new("toggle-line-wrap", IconName::TextWrap)
+                        .aria_label(label)
+                        .toggle_state(wrapped)
+                        .tooltip(Tooltip::for_action_title(label, &ToggleSoftWrap))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.toggle_wrap(&ToggleSoftWrap, window, cx)
+                        })),
+                )
+            })
             .when_some(history.commits.get(self.selected), |header, revision| {
                 let sha = revision.sha.clone();
                 header
@@ -444,6 +486,15 @@ mod tests {
         use util::test::TempTree;
 
         init_test(cx);
+        cx.update(|cx| {
+            use gpui::UpdateGlobal as _;
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.soft_wrap =
+                        Some(language::language_settings::SoftWrap::EditorWidth);
+                });
+            });
+        });
         cx.executor().allow_parking();
         let tree = TempTree::new(serde_json::json!({}));
         let root = tree.path();
@@ -530,10 +581,19 @@ mod tests {
             assert!(text.contains("-original\n+updated"));
             assert!(!text.contains("other"));
         });
+        assert!(
+            cx.update(|_, cx| matches!(patch.read(cx).soft_wrap_mode(cx), SoftWrap::EditorWidth))
+        );
+        cx.dispatch_action(ToggleSoftWrap);
+        assert!(cx.update(|_, cx| matches!(patch.read(cx).soft_wrap_mode(cx), SoftWrap::None)));
         cx.simulate_keystrokes("down");
         cx.update(|_, cx| {
             let view = view.read(cx);
             let earlier = view.patch.as_ref().expect("earlier revision");
+            assert!(matches!(
+                earlier.read(cx).soft_wrap_mode(cx),
+                SoftWrap::None
+            ));
             let text = earlier.read(cx).buffer().read(cx).snapshot(cx).text();
             assert!(text.contains("+original"));
             assert!(!text.contains("updated"));
@@ -542,6 +602,15 @@ mod tests {
                 "before\nupdated\nother\n"
             );
         });
+        let earlier = cx.update(|window, cx| {
+            let earlier = view.read(cx).patch.clone().expect("earlier revision");
+            earlier.focus_handle(cx).focus(window, cx);
+            earlier
+        });
+        cx.dispatch_action(ToggleSoftWrap);
+        assert!(
+            cx.update(|_, cx| matches!(earlier.read(cx).soft_wrap_mode(cx), SoftWrap::EditorWidth))
+        );
     }
 
     #[test]

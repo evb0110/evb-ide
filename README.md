@@ -18,8 +18,10 @@ endorsed by Zed Industries or JetBrains.
 
 - IntelliJ Light and Dark themes, JetBrains file icons, JetBrains Mono, and
   the JetBrains keymap, configured out of the box.
-- Go to File in the title bar or with double Shift, and Find in Files
+- Go to File with double Shift, and Find in Files
   with a navigable list of matching files, folders, and match counts.
+- Long lines wrap to the editor width by default. Choose **View → Toggle Line Wrap**
+  to switch wrapping for the current editor or line history tab.
 - A title-bar run configuration picker for package.json scripts, Composer
   scripts, and Zed tasks, with Run, Debug for Node.js, Rerun, and Stop.
 - A Git Log tool window with a branches tree, filters, commit operations,

@@ -259,6 +259,7 @@ mod evb_default_settings_tests {
         let merged = parse_json_with_comments::<serde_json::Value>(&app_default_settings())
             .expect("merged defaults are valid JSON");
         assert_eq!(merged["base_keymap"], "JetBrains");
+        assert_eq!(merged["soft_wrap"], "editor_width");
         assert_eq!(merged["theme"]["light"], "IntelliJ Light");
         assert_eq!(merged["telemetry"]["metrics"], false);
         assert_eq!(merged["default_open_behavior"], "new_window");
